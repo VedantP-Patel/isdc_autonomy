@@ -1,4 +1,6 @@
+#include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <memory>
 #include "rclcpp/rclcpp.hpp"
 #include "geometry_msgs/msg/twist_stamped.hpp"
@@ -15,6 +17,7 @@ public:
         vx_ = msg.twist.linear.x;
         vy_ = msg.twist.linear.y;
         vz_ = msg.twist.linear.z;
+        vyaw_ = msg.twist.angular.z;
       });
 
     timer_ = this->create_wall_timer(20ms, [this]() {
@@ -22,6 +25,7 @@ public:
       x_ += vx_ * dt;
       y_ += vy_ * dt;
       z_ = std::max(0.0, z_ + vz_ * dt);  // Ground floor at z = 0
+      yaw_ += vyaw_ * dt;
 
       auto odom = nav_msgs::msg::Odometry();
       odom.header.stamp = this->now();
@@ -29,6 +33,8 @@ public:
       odom.pose.pose.position.x = x_;
       odom.pose.pose.position.y = y_;
       odom.pose.pose.position.z = z_;
+      odom.pose.pose.orientation.z = std::sin(yaw_ / 2.0);
+      odom.pose.pose.orientation.w = std::cos(yaw_ / 2.0);
       odom_pub_->publish(odom);
     });
   }
@@ -37,8 +43,8 @@ private:
   rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr odom_pub_;
   rclcpp::Subscription<geometry_msgs::msg::TwistStamped>::SharedPtr cmd_sub_;
   rclcpp::TimerBase::SharedPtr timer_;
-  double x_ = 0.0, y_ = 0.0, z_ = 0.0;
-  double vx_ = 0.0, vy_ = 0.0, vz_ = 0.0;
+  double x_ = 0.0, y_ = 0.0, z_ = 0.0, yaw_ = 0.0;
+  double vx_ = 0.0, vy_ = 0.0, vz_ = 0.0, vyaw_ = 0.0;
 };
 
 int main(int argc, char * argv[]) {

@@ -26,6 +26,13 @@ public:
         current_x_ = msg.pose.pose.position.x;
         current_y_ = msg.pose.pose.position.y;
         current_z_ = msg.pose.pose.position.z;
+
+        // Extract yaw from quaternion (black-box helper)
+        const auto & q = msg.pose.pose.orientation;
+        double siny_cosp = 2.0 * (q.w * q.z + q.x * q.y);
+        double cosy_cosp = 1.0 - 2.0 * (q.y * q.y + q.z * q.z);
+        current_yaw_ = std::atan2(siny_cosp, cosy_cosp);
+
         has_odom_ = true;
       });
 
@@ -34,15 +41,24 @@ public:
   }
 
 private:
+  // Keeps angle errors within [-pi, +pi] so the drone always takes the shortest turn
+  double normalize_angle(double angle) {
+    while (angle > M_PI) angle -= 2.0 * M_PI;
+    while (angle < -M_PI) angle += 2.0 * M_PI;
+    return angle;
+  }
+
   void control_loop() {
-    if (!has_odom_) return;  // Safety: never command blindly without position data
+    if (!has_odom_) return;
 
     auto cmd = geometry_msgs::msg::TwistStamped();
     cmd.header.stamp = this->now();
     cmd.header.frame_id = "odom";
 
     const double kp = 1.2;
+    const double kp_yaw = 1.5;
     const double max_speed = 1.0;
+    const double max_yaw_rate = 1.0;
 
     if (state_ == MissionState::TAKEOFF) {
       double error_z = 2.0 - current_z_;
@@ -67,27 +83,34 @@ private:
       double error_y = target_y - current_y_;
       double error_z = target_z - current_z_;
 
+      // Point the nose toward the waypoint
+      double target_yaw = std::atan2(error_y, error_x);
+      double yaw_error = normalize_angle(target_yaw - current_yaw_);
+
       cmd.twist.linear.x = std::clamp(kp * error_x, -max_speed, max_speed);
       cmd.twist.linear.y = std::clamp(kp * error_y, -max_speed, max_speed);
       cmd.twist.linear.z = std::clamp(kp * error_z, -max_speed, max_speed);
+      cmd.twist.angular.z = std::clamp(kp_yaw * yaw_error, -max_yaw_rate, max_yaw_rate);
 
       if (std::abs(error_x) < 0.1 && std::abs(error_y) < 0.1 && std::abs(error_z) < 0.1) {
         hover_start_time_ = this->now();
         RCLCPP_INFO(
           this->get_logger(),
-          "Reached waypoint %zu (%.1f, %.1f, %.1f). Hovering...",
-          current_wp_idx_, target_x, target_y, target_z);
+          "Reached waypoint %zu (%.1f, %.1f, %.1f) at yaw %.2f rad. Hovering...",
+          current_wp_idx_, target_x, target_y, target_z, current_yaw_);
         state_ = MissionState::HOVER;
       }
     }
     else if (state_ == MissionState::HOVER) {
       RCLCPP_INFO_THROTTLE(
         this->get_logger(), *this->get_clock(), 1000,
-        "Hovering at (%.2f, %.2f, %.2f)...", current_x_, current_y_, current_z_);
+        "Hovering at (%.2f, %.2f, %.2f), yaw: %.2f rad...",
+        current_x_, current_y_, current_z_, current_yaw_);
 
       cmd.twist.linear.x = 0.0;
       cmd.twist.linear.y = 0.0;
       cmd.twist.linear.z = 0.0;
+      cmd.twist.angular.z = 0.0;
 
       if ((this->now() - hover_start_time_).seconds() >= 3.0) {
         current_wp_idx_++;
@@ -127,7 +150,7 @@ private:
   };
   size_t current_wp_idx_ = 0;
 
-  double current_x_ = 0.0, current_y_ = 0.0, current_z_ = 0.0;
+  double current_x_ = 0.0, current_y_ = 0.0, current_z_ = 0.0, current_yaw_ = 0.0;
   bool has_odom_ = false;
 };
 
