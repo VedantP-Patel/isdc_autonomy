@@ -1,0 +1,17 @@
+# Build & IDE artifacts
+build/
+install/
+log/
+*.o
+*.a
+*.so
+*.exe
+*.out
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+Makefile
+.vscode/
+.idea/
+*.swp
+*~

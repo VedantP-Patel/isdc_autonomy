@@ -1,0 +1,139 @@
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <memory>
+#include <vector>
+#include "rclcpp/rclcpp.hpp"
+#include "geometry_msgs/msg/twist_stamped.hpp"
+#include "nav_msgs/msg/odometry.hpp"
+
+using namespace std::chrono_literals;
+
+enum class MissionState { TAKEOFF, FLY_TO_WAYPOINT, HOVER, LAND };
+
+struct Waypoint {
+  double x;
+  double y;
+  double z;
+};
+
+class MissionController : public rclcpp::Node {
+public:
+  MissionController() : Node("mission_controller"), state_(MissionState::TAKEOFF) {
+    cmd_pub_ = this->create_publisher<geometry_msgs::msg::TwistStamped>("/cmd_vel", 10);
+    odom_sub_ = this->create_subscription<nav_msgs::msg::Odometry>(
+      "/odom", 10, [this](const nav_msgs::msg::Odometry & msg) {
+        current_x_ = msg.pose.pose.position.x;
+        current_y_ = msg.pose.pose.position.y;
+        current_z_ = msg.pose.pose.position.z;
+        has_odom_ = true;
+      });
+
+    // 20 Hz control loop (50 ms)
+    timer_ = this->create_wall_timer(50ms, std::bind(&MissionController::control_loop, this));
+  }
+
+private:
+  void control_loop() {
+    if (!has_odom_) return;  // Safety: never command blindly without position data
+
+    auto cmd = geometry_msgs::msg::TwistStamped();
+    cmd.header.stamp = this->now();
+    cmd.header.frame_id = "odom";
+
+    const double kp = 1.2;
+    const double max_speed = 1.0;
+
+    if (state_ == MissionState::TAKEOFF) {
+      double error_z = 2.0 - current_z_;
+      cmd.twist.linear.z = std::clamp(kp * error_z, -max_speed, max_speed);
+
+      if (std::abs(error_z) < 0.1) {
+        RCLCPP_INFO(this->get_logger(), "Reached 2.0m! Switching to FLY_TO_WAYPOINT.");
+        state_ = MissionState::FLY_TO_WAYPOINT;
+      }
+    } 
+    else if (state_ == MissionState::FLY_TO_WAYPOINT) {
+      if (current_wp_idx_ >= waypoints_.size()) {
+        state_ = MissionState::LAND;
+        return;
+      }
+
+      double target_x = waypoints_[current_wp_idx_].x;
+      double target_y = waypoints_[current_wp_idx_].y;
+      double target_z = waypoints_[current_wp_idx_].z;
+
+      double error_x = target_x - current_x_;
+      double error_y = target_y - current_y_;
+      double error_z = target_z - current_z_;
+
+      cmd.twist.linear.x = std::clamp(kp * error_x, -max_speed, max_speed);
+      cmd.twist.linear.y = std::clamp(kp * error_y, -max_speed, max_speed);
+      cmd.twist.linear.z = std::clamp(kp * error_z, -max_speed, max_speed);
+
+      if (std::abs(error_x) < 0.1 && std::abs(error_y) < 0.1 && std::abs(error_z) < 0.1) {
+        hover_start_time_ = this->now();
+        RCLCPP_INFO(
+          this->get_logger(),
+          "Reached waypoint %zu (%.1f, %.1f, %.1f). Hovering...",
+          current_wp_idx_, target_x, target_y, target_z);
+        state_ = MissionState::HOVER;
+      }
+    }
+    else if (state_ == MissionState::HOVER) {
+      RCLCPP_INFO_THROTTLE(
+        this->get_logger(), *this->get_clock(), 1000,
+        "Hovering at (%.2f, %.2f, %.2f)...", current_x_, current_y_, current_z_);
+
+      cmd.twist.linear.x = 0.0;
+      cmd.twist.linear.y = 0.0;
+      cmd.twist.linear.z = 0.0;
+
+      if ((this->now() - hover_start_time_).seconds() >= 3.0) {
+        current_wp_idx_++;
+        if (current_wp_idx_ >= waypoints_.size()) {
+          RCLCPP_INFO(this->get_logger(), "All waypoints complete! Switching to LAND.");
+          state_ = MissionState::LAND;
+        } else {
+          state_ = MissionState::FLY_TO_WAYPOINT;
+        }
+      }
+    }
+    else if (state_ == MissionState::LAND) {
+      double error_z = 0.0 - current_z_;
+      cmd.twist.linear.z = std::clamp(kp * error_z, -max_speed, max_speed);
+
+      if (current_z_ < 0.1) {
+        RCLCPP_INFO(this->get_logger(), "Landed! Mission Complete.");
+        cmd.twist.linear.z = 0.0;
+        timer_->cancel();
+      }
+    }
+
+    cmd_pub_->publish(cmd);
+  }
+
+  rclcpp::Publisher<geometry_msgs::msg::TwistStamped>::SharedPtr cmd_pub_;
+  rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr odom_sub_;
+  rclcpp::TimerBase::SharedPtr timer_;
+  rclcpp::Time hover_start_time_;
+
+  MissionState state_;
+  std::vector<Waypoint> waypoints_ = {
+    {5.0, 0.0, 2.0},
+    {5.0, 3.0, 2.0},
+    {0.0, 3.0, 2.0},
+    {0.0, 0.0, 2.0}
+  };
+  size_t current_wp_idx_ = 0;
+
+  double current_x_ = 0.0, current_y_ = 0.0, current_z_ = 0.0;
+  bool has_odom_ = false;
+};
+
+int main(int argc, char * argv[]) {
+  rclcpp::init(argc, argv);
+  rclcpp::spin(std::make_shared<MissionController>());
+  rclcpp::shutdown();
+  return 0;
+}
