@@ -36,6 +36,13 @@ public:
         has_odom_ = true;
       });
 
+    this->declare_parameter("kp", 1.2);
+    this->declare_parameter("kp_yaw", 1.5);
+    this->declare_parameter("max_speed", 1.0);
+    this->declare_parameter("max_yaw_rate", 1.0);
+    this->declare_parameter("takeoff_alt", 2.0);
+    this->declare_parameter("hover_duration", 3.0);
+
     // 20 Hz control loop (50 ms)
     timer_ = this->create_wall_timer(50ms, std::bind(&MissionController::control_loop, this));
   }
@@ -55,10 +62,13 @@ private:
     cmd.header.stamp = this->now();
     cmd.header.frame_id = "odom";
 
-    const double kp = 1.2;
-    const double kp_yaw = 1.5;
-    const double max_speed = 1.0;
-    const double max_yaw_rate = 1.0;
+    double kp = this->get_parameter("kp").as_double();
+    double kp_yaw = this->get_parameter("kp_yaw").as_double();
+    double max_speed = this->get_parameter("max_speed").as_double();
+    double max_yaw_rate = this->get_parameter("max_yaw_rate").as_double();
+    double takeoff_alt = this->get_parameter("takeoff_alt").as_double();
+    double hover_duration = this->get_parameter("hover_duration").as_double();
+
 
     if (state_ == MissionState::TAKEOFF) {
       double error_z = 2.0 - current_z_;
