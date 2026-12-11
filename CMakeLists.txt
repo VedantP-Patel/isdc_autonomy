@@ -23,8 +23,6 @@ if(BUILD_TESTING)
   ament_lint_auto_find_test_dependencies()
 endif()
 
-ament_package()
-
 add_executable(mission_controller src/mission_controller.cpp)
 target_link_libraries(mission_controller PUBLIC rclcpp::rclcpp ${geometry_msgs_TARGETS} ${nav_msgs_TARGETS})
 
@@ -34,6 +32,12 @@ target_link_libraries(mock_drone PUBLIC rclcpp::rclcpp ${geometry_msgs_TARGETS} 
 install(TARGETS
   mission_controller
   mock_drone
-  DESTINATION lib/${PROJECT_NAME})
-s
+  DESTINATION lib/${PROJECT_NAME}
+)
+
+install(DIRECTORY launch
+  DESTINATION share/${PROJECT_NAME}
+)
+
+ament_package()
 
