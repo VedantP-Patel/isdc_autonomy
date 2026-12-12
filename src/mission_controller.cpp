@@ -17,6 +17,13 @@ struct Waypoint {
   double z;
 };
 
+enum class FailsafeLevel {
+    NONE,
+    FREEZE,
+    HOVER,
+    EMERGENCY_LAND
+};
+
 class MissionController : public rclcpp::Node {
 public:
   MissionController() : Node("mission_controller"), state_(MissionState::TAKEOFF) {
@@ -34,7 +41,8 @@ public:
         current_yaw_ = std::atan2(siny_cosp, cosy_cosp);
 
         last_odom_time_ = this->now();
-        has_odom_ = true;
+        received_first_odom_ = true;
+        // has_odom_ = true;
       });
 
     // Dynamic Variables (We can change mid Flight like a Boss!) (How that's {italic}'ahhhhhhh') 
@@ -58,10 +66,71 @@ private:
   }
 
   void control_loop() {
-    // Saftey time starts at 1970 year
-    if (last_odom_time_.nanoseconds() == 0) return;
-    
-    // Watch Dog
+    if (!received_first_odom_) return;
+
+    double odom_age = (this->now() - last_odom_time_).seconds();
+
+    auto cmd = geometry_msgs::msg::TwistStamped();
+    cmd.header.stamp = this->now();
+    cmd.header.frame_id = "odom";
+
+    if (odom_age < 0.5)
+    {
+      failsafe_level_ = FailsafeLevel::NONE;
+    }
+      else if (odom_age < 1.0)
+    {
+      failsafe_level_ = FailsafeLevel::FREEZE;
+    }
+      else if (odom_age < 3.0)
+    {
+      failsafe_level_ = FailsafeLevel::HOVER;
+    }
+    else
+    {
+      failsafe_level_ = FailsafeLevel::EMERGENCY_LAND;
+    }
+
+    // NEW Watch-Dog
+
+    switch(failsafe_level_)
+    {
+      case FailsafeLevel::NONE:
+          break;
+
+      case FailsafeLevel::FREEZE:
+          cmd.twist.linear.x = 0.0;
+          cmd.twist.linear.y = 0.0;
+          cmd.twist.linear.z = 0.0;
+          cmd.twist.angular.z = 0.0;
+
+          cmd_pub_->publish(cmd);
+          return;
+
+      case FailsafeLevel::HOVER:
+
+          cmd.twist.linear.x = 0.0;
+          cmd.twist.linear.y = 0.0;
+          cmd.twist.linear.z = 0.0;
+          cmd.twist.angular.z = 0.0;
+
+          RCLCPP_WARN_THROTTLE(
+              this->get_logger(),
+              *this->get_clock(),
+              1000,
+              "Odometry stale. Hovering...");
+
+          cmd_pub_->publish(cmd);
+          return;
+
+      case FailsafeLevel::EMERGENCY_LAND:
+
+          state_ = MissionState::LAND;
+          failsafe_land_ = true;
+          break;
+    }
+
+    /* Watch Dog
     if (!has_odom_ && state_ != MissionState::LAND) {
       if ((this->now() - last_odom_time_).seconds() > 3.0) {
         RCLCPP_WARN(this->get_logger(), "odom disconnected! Emergency landing...");
@@ -71,10 +140,7 @@ private:
         state_ = MissionState::HOVER;
       }
     }
-
-    auto cmd = geometry_msgs::msg::TwistStamped();
-    cmd.header.stamp = this->now();
-    cmd.header.frame_id = "odom";
+    */
 
     double kp = this->get_parameter("kp").as_double();
     double kp_yaw = this->get_parameter("kp_yaw").as_double();
@@ -85,17 +151,18 @@ private:
 
 
     if (state_ == MissionState::TAKEOFF) {
-      double error_z = 2.0 - current_z_;
+      double error_z = takeoff_alt - current_z_;
       cmd.twist.linear.z = std::clamp(kp * error_z, -max_speed, max_speed);
 
       if (std::abs(error_z) < 0.1) {
-        RCLCPP_INFO(this->get_logger(), "Reached 2.0m! Switching to FLY_TO_WAYPOINT.");
+        RCLCPP_INFO(this->get_logger(), "Reached %.1fm! Switching to FLY_TO_WAYPOINT.", takeoff_alt);
         state_ = MissionState::FLY_TO_WAYPOINT;
       }
     } 
     else if (state_ == MissionState::FLY_TO_WAYPOINT) {
       if (current_wp_idx_ >= waypoints_.size()) {
         state_ = MissionState::LAND;
+        cmd_pub_->publish(cmd);
         return;
       }
 
@@ -136,18 +203,18 @@ private:
       cmd.twist.linear.z = 0.0;
       cmd.twist.angular.z = 0.0;
 
-      if (!has_odom_) {
+      /*if (!has_odom_) {
         cmd_pub_->publish(cmd);
         return;
-      } 
+      } */
 
-      if (failsafe_land_) {
+      /*if (failsafe_land_) {
         state_ = MissionState::FLY_TO_WAYPOINT;
         failsafe_land_ = false;
         return;
-      }
+      } */
 
-      if ((this->now() - hover_start_time_).seconds() >= 3.0) {
+      if ((this->now() - hover_start_time_).seconds() >= hover_duration) {
         current_wp_idx_++;
         if (current_wp_idx_ >= waypoints_.size()) {
           RCLCPP_INFO(this->get_logger(), "All waypoints complete! Switching to LAND.");
@@ -159,21 +226,27 @@ private:
     }
     else if (state_ == MissionState::LAND) {
       double error_z = 0.0 - current_z_;
-      cmd.twist.linear.z = std::clamp(kp * error_z, -max_speed, max_speed);
+
+      cmd.twist.linear.x = 0.0;
+      cmd.twist.linear.y = 0.0;
+      cmd.twist.angular.z = 0.0;
+      cmd.twist.linear.z = std::clamp(kp * error_z, -max_speed, 0.0);
       
       // Manual calculate vertical position for failsafe mode 
       if (failsafe_land_) {
         current_z_ += cmd.twist.linear.z * 0.05;
       }
       
-      if (current_z_ < 0.1) {
+      if (current_z_ < 0.1){
+        failsafe_land_ = false;
+
         RCLCPP_INFO(this->get_logger(), "Landed! Mission Complete.");
         cmd.twist.linear.z = 0.0;
         timer_->cancel();
       }
     }
 
-    has_odom_ = false;
+    // has_odom_ = false;
     cmd_pub_->publish(cmd);
   }
 
@@ -182,7 +255,7 @@ private:
   rclcpp::TimerBase::SharedPtr timer_;
   rclcpp::Time hover_start_time_;
   
-  // Watch Dog Parameters
+  // Old Watch Dog Parameters
   rclcpp::Time last_odom_time_;
   bool failsafe_land_ = false;
 
@@ -196,7 +269,12 @@ private:
   size_t current_wp_idx_ = 0;
 
   double current_x_ = 0.0, current_y_ = 0.0, current_z_ = 0.0, current_yaw_ = 0.0;
-  bool has_odom_ = false;
+  // bool has_odom_ = false;
+
+  // New Watch-Dog
+  FailsafeLevel failsafe_level_ = FailsafeLevel::NONE;
+
+  bool received_first_odom_ = false;
 };
 
 int main(int argc, char * argv[]) {
