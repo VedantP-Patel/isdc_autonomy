@@ -27,15 +27,17 @@ public:
         current_y_ = msg.pose.pose.position.y;
         current_z_ = msg.pose.pose.position.z;
 
-        // Extract yaw from quaternion (black-box helper)
+        // Extract yaw from quaternion [I don't understand 4D now (pending)]
         const auto & q = msg.pose.pose.orientation;
         double siny_cosp = 2.0 * (q.w * q.z + q.x * q.y);
         double cosy_cosp = 1.0 - 2.0 * (q.y * q.y + q.z * q.z);
         current_yaw_ = std::atan2(siny_cosp, cosy_cosp);
 
+        last_odom_time_ = this->now();
         has_odom_ = true;
       });
 
+    // Dynamic Variables (We can change mid Flight like a Boss!) (How that's {italic}'ahhhhhhh') 
     this->declare_parameter("kp", 1.2);
     this->declare_parameter("kp_yaw", 1.5);
     this->declare_parameter("max_speed", 1.0);
@@ -48,7 +50,7 @@ public:
   }
 
 private:
-  // Keeps angle errors within [-pi, +pi] so the drone always takes the shortest turn
+  // Keeps angle errors within [-pi, +pi] so the drone always takes the shortest turn {I said I don't know}
   double normalize_angle(double angle) {
     while (angle > M_PI) angle -= 2.0 * M_PI;
     while (angle < -M_PI) angle += 2.0 * M_PI;
@@ -56,7 +58,19 @@ private:
   }
 
   void control_loop() {
-    if (!has_odom_) return;
+    // Saftey time starts at 1970 year
+    if (last_odom_time_.nanoseconds() == 0) return;
+    
+    // Watch Dog
+    if (!has_odom_ && state_ != MissionState::LAND) {
+      if ((this->now() - last_odom_time_).seconds() > 3.0) {
+        RCLCPP_WARN(this->get_logger(), "odom disconnected! Emergency landing...");
+        failsafe_land_ = true;
+        state_ = MissionState::LAND;
+      } else {
+        state_ = MissionState::HOVER;
+      }
+    }
 
     auto cmd = geometry_msgs::msg::TwistStamped();
     cmd.header.stamp = this->now();
@@ -122,6 +136,17 @@ private:
       cmd.twist.linear.z = 0.0;
       cmd.twist.angular.z = 0.0;
 
+      if (!has_odom_) {
+        cmd_pub_->publish(cmd);
+        return;
+      } 
+
+      if (failsafe_land_) {
+        state_ = MissionState::FLY_TO_WAYPOINT;
+        failsafe_land_ = false;
+        return;
+      }
+
       if ((this->now() - hover_start_time_).seconds() >= 3.0) {
         current_wp_idx_++;
         if (current_wp_idx_ >= waypoints_.size()) {
@@ -135,7 +160,12 @@ private:
     else if (state_ == MissionState::LAND) {
       double error_z = 0.0 - current_z_;
       cmd.twist.linear.z = std::clamp(kp * error_z, -max_speed, max_speed);
-
+      
+      // Manual calculate vertical position for failsafe mode 
+      if (failsafe_land_) {
+        current_z_ += cmd.twist.linear.z * 0.05;
+      }
+      
       if (current_z_ < 0.1) {
         RCLCPP_INFO(this->get_logger(), "Landed! Mission Complete.");
         cmd.twist.linear.z = 0.0;
@@ -143,6 +173,7 @@ private:
       }
     }
 
+    has_odom_ = false;
     cmd_pub_->publish(cmd);
   }
 
@@ -150,6 +181,10 @@ private:
   rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr odom_sub_;
   rclcpp::TimerBase::SharedPtr timer_;
   rclcpp::Time hover_start_time_;
+  
+  // Watch Dog Parameters
+  rclcpp::Time last_odom_time_;
+  bool failsafe_land_ = false;
 
   MissionState state_;
   std::vector<Waypoint> waypoints_ = {
