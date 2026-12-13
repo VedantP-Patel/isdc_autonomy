@@ -56,6 +56,8 @@ public:
     this->declare_parameter("max_yaw_rate", 1.0);
     this->declare_parameter("takeoff_alt", 2.0);
     this->declare_parameter("hover_duration", 3.0);
+    this->declare_parameter("waypoint_tolerance", 0.15);
+    this->declare_parameter("home_tolerance", 0.5);
 
     home_ = {0.0, 0.0, this->get_parameter("takeoff_alt").as_double()};
 
@@ -232,8 +234,8 @@ private:
     double max_yaw_rate = this->get_parameter("max_yaw_rate").as_double();
     double takeoff_alt = this->get_parameter("takeoff_alt").as_double();
     double hover_duration = this->get_parameter("hover_duration").as_double();
-    double waypoint_tolerance = 0.15;
-    double home_tolerance = 0.5;
+    double waypoint_tolerance = this->get_parameter("waypoint_tolerance").as_double();
+    double home_tolerance = this->get_parameter("home_tolerance").as_double();
     home_.z = takeoff_alt;
 
     if (!received_battery_) {
@@ -339,8 +341,14 @@ private:
         failsafe_land_ = false;
 
         RCLCPP_INFO(this->get_logger(), "Landed! Mission Complete.");
+        cmd.twist.linear.x = 0.0;
+        cmd.twist.linear.y = 0.0;
         cmd.twist.linear.z = 0.0;
+        cmd.twist.angular.z = 0.0;
+
+        cmd_pub_->publish(cmd);
         timer_->cancel();
+        return;
       }
     }
 
