@@ -54,7 +54,11 @@ struct ControllerParams {
 
 class MissionController : public rclcpp::Node {
 public:
-  MissionController() : Node("mission_controller"), state_(MissionState::TAKEOFF) {
+  MissionController()
+  : Node("mission_controller"),
+    state_(MissionState::TAKEOFF),
+    resume_state_(MissionState::TAKEOFF)
+  {
     cmd_pub_ = this->create_publisher<geometry_msgs::msg::TwistStamped>("/cmd_vel", 10);
     odom_sub_ = this->create_subscription<nav_msgs::msg::Odometry>(
       "/odom", 10, [this](const nav_msgs::msg::Odometry & msg) {
@@ -70,7 +74,6 @@ public:
 
         last_odom_time_ = this->now();
         received_first_odom_ = true;
-        // has_odom_ = true;
       });
 
     // Dynamic Variables (We can change mid Flight like a Boss!) (How that's {italic}'ahhhhhhh') 
@@ -110,6 +113,11 @@ public:
           RCLCPP_WARN(this->get_logger(), "Mission aborted! Returning home.");
           set_state(MissionState::RETURN_HOME);
         }
+      });
+
+    obstacle_sub_ = this->create_subscription<std_msgs::msg::Bool>(
+      "/obstacle_detected", 10, [this](const std_msgs::msg::Bool & msg) {
+        obstacle_detected_ = msg.data;
       });
 
     // 20 Hz control loop (50 ms)
@@ -259,18 +267,6 @@ private:
           break;
     }
 
-    /* Watch Dog
-    if (!has_odom_ && state_ != MissionState::LAND) {
-      if ((this->now() - last_odom_time_).seconds() > 3.0) {
-        RCLCPP_WARN(this->get_logger(), "odom disconnected! Emergency landing...");
-        failsafe_land_ = true;
-        state_ = MissionState::LAND;
-      } else {
-        state_ = MissionState::HOVER;
-      }
-    }
-    */
-
     if (!received_battery_) {
       RCLCPP_WARN_THROTTLE(
         this->get_logger(),
@@ -289,6 +285,15 @@ private:
           "Low battery (%.1f%%)! Returning home.", battery_percent_);
         set_state(MissionState::RETURN_HOME);
       }
+    }
+
+    if (obstacle_detected_ &&
+        state_ != MissionState::LAND &&
+        state_ != MissionState::RETURN_HOME &&
+        state_ != MissionState::AVOID_OBSTACLE)
+    {
+      resume_state_ = state_;
+      set_state(MissionState::AVOID_OBSTACLE);
     }
 
     switch (state_) {
@@ -332,17 +337,6 @@ private:
         cmd.twist.linear.z = 0.0;
         cmd.twist.angular.z = 0.0;
 
-        /*if (!has_odom_) {
-          cmd_pub_->publish(cmd);
-          return;
-        } */
-
-        /*if (failsafe_land_) {
-          state_ = MissionState::FLY_TO_WAYPOINT;
-          failsafe_land_ = false;
-          return;
-        } */
-
         if ((this->now() - hover_start_time_).seconds() >= params_.hover_duration) {
           current_wp_idx_++;
           if (current_wp_idx_ >= waypoints_.size()) {
@@ -355,14 +349,23 @@ private:
         break;
       }
 
-      /*case MissionState::AVOID_OBSTACLE: {
-        // Placeholder for V2 obstacle avoidance; hold position safely
+      case MissionState::AVOID_OBSTACLE: {
         cmd.twist.linear.x = 0.0;
         cmd.twist.linear.y = 0.0;
         cmd.twist.linear.z = 0.0;
         cmd.twist.angular.z = 0.0;
+
+        RCLCPP_INFO_THROTTLE(
+          this->get_logger(),
+          *this->get_clock(),
+          1000,
+          "Obstacle avoidance active.");
+
+        if (!obstacle_detected_) {
+          set_state(resume_state_);
+        }
         break;
-      } */
+      }
 
       case MissionState::RETURN_HOME: {
         if (fly_toward(home_, params_.home_tolerance, cmd)) {
@@ -405,7 +408,6 @@ private:
       }
     }
 
-    // has_odom_ = false;
     cmd_pub_->publish(cmd);
   }
 
@@ -414,6 +416,7 @@ private:
   rclcpp::Subscription<sensor_msgs::msg::BatteryState>::SharedPtr battery_sub_;
   rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr return_home_sub_;
   rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr mission_abort_sub_;
+  rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr obstacle_sub_;
   rclcpp::TimerBase::SharedPtr timer_;
   rclcpp::Time hover_start_time_;
   
@@ -422,6 +425,7 @@ private:
   bool failsafe_land_ = false;
 
   MissionState state_;
+  MissionState resume_state_;
   ControllerParams params_{};
   Waypoint home_{0.0, 0.0, 2.0};
   double battery_percent_ = 100.0;
@@ -434,13 +438,13 @@ private:
   size_t current_wp_idx_ = 0;
 
   double current_x_ = 0.0, current_y_ = 0.0, current_z_ = 0.0, current_yaw_ = 0.0;
-  // bool has_odom_ = false;
 
   // New Watch-Dog
   FailsafeLevel failsafe_level_ = FailsafeLevel::NONE;
 
   bool received_first_odom_ = false;
   bool received_battery_ = false;
+  bool obstacle_detected_ = false;
 };
 
 int main(int argc, char * argv[]) {
