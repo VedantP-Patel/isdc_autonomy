@@ -65,12 +65,15 @@ public:
     this->declare_parameter("hover_duration", 3.0);
     this->declare_parameter("waypoint_tolerance", 0.15);
     this->declare_parameter("home_tolerance", 0.5);
+    this->declare_parameter("freeze_timeout", 0.5);
+    this->declare_parameter("hover_timeout", 1.0);
+    this->declare_parameter("emergency_timeout", 3.0);
 
     home_ = {0.0, 0.0, this->get_parameter("takeoff_alt").as_double()};
 
     battery_sub_ = this->create_subscription<sensor_msgs::msg::BatteryState>(
       "/battery", 10, [this](const sensor_msgs::msg::BatteryState & msg) {
-        if (msg.percentage >= 0.0f) {
+        if (msg.percentage >= 0.0f && msg.percentage <= 1.0f) {
           battery_percent_ = msg.percentage * 100.0f;
           received_battery_ = true;
         }
@@ -164,15 +167,19 @@ private:
     cmd.header.stamp = this->now();
     cmd.header.frame_id = "odom";
 
-    if (odom_age < 0.5)
+    double freeze_timeout = this->get_parameter("freeze_timeout").as_double();
+    double hover_timeout = this->get_parameter("hover_timeout").as_double();
+    double emergency_timeout = this->get_parameter("emergency_timeout").as_double();
+
+    if (odom_age < freeze_timeout)
     {
       failsafe_level_ = FailsafeLevel::NONE;
     }
-      else if (odom_age < 1.0)
+      else if (odom_age < hover_timeout)
     {
       failsafe_level_ = FailsafeLevel::FREEZE;
     }
-      else if (odom_age < 3.0)
+      else if (odom_age < emergency_timeout)
     {
       failsafe_level_ = FailsafeLevel::HOVER;
     }
