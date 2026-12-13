@@ -6,10 +6,14 @@
 #include "rclcpp/rclcpp.hpp"
 #include "geometry_msgs/msg/twist_stamped.hpp"
 #include "nav_msgs/msg/odometry.hpp"
+#include "sensor_msgs/msg/battery_state.hpp"
+#include "std_msgs/msg/bool.hpp"
 
 using namespace std::chrono_literals;
 
-enum class MissionState { TAKEOFF, FLY_TO_WAYPOINT, HOVER, LAND };
+constexpr double PI = 3.14159265358979323846;
+
+enum class MissionState { TAKEOFF, FLY_TO_WAYPOINT, HOVER, RETURN_HOME, LAND };
 
 struct Waypoint {
   double x;
@@ -53,16 +57,90 @@ public:
     this->declare_parameter("takeoff_alt", 2.0);
     this->declare_parameter("hover_duration", 3.0);
 
+    home_ = {0.0, 0.0, this->get_parameter("takeoff_alt").as_double()};
+
+    battery_sub_ = this->create_subscription<sensor_msgs::msg::BatteryState>(
+      "/battery", 10, [this](const sensor_msgs::msg::BatteryState & msg) {
+        battery_percent_ = msg.percentage * 100.0f;
+        received_battery_ = true;
+      });
+
+    return_home_sub_ = this->create_subscription<std_msgs::msg::Bool>(
+      "/return_home", 10, [this](const std_msgs::msg::Bool & msg) {
+        if (msg.data && state_ != MissionState::LAND) {
+          RCLCPP_INFO(this->get_logger(), "Operator requested return home.");
+          set_state(MissionState::RETURN_HOME);
+        }
+      });
+
+    mission_abort_sub_ = this->create_subscription<std_msgs::msg::Bool>(
+      "/mission_abort", 10, [this](const std_msgs::msg::Bool & msg) {
+        if (msg.data && state_ != MissionState::LAND) {
+          RCLCPP_WARN(this->get_logger(), "Mission aborted! Returning home.");
+          set_state(MissionState::RETURN_HOME);
+        }
+      });
+
     // 20 Hz control loop (50 ms)
     timer_ = this->create_wall_timer(50ms, std::bind(&MissionController::control_loop, this));
   }
 
 private:
+  const char * state_to_string(MissionState state) const {
+    switch (state) {
+      case MissionState::TAKEOFF: return "TAKEOFF";
+      case MissionState::FLY_TO_WAYPOINT: return "FLY_TO_WAYPOINT";
+      case MissionState::HOVER: return "HOVER";
+      case MissionState::RETURN_HOME: return "RETURN_HOME";
+      case MissionState::LAND: return "LAND";
+    }
+    return "UNKNOWN";
+  }
+
+  void set_state(MissionState new_state) {
+    if (state_ == new_state) {
+      return;
+    }
+    RCLCPP_INFO(
+      this->get_logger(),
+      "State changed: %s -> %s",
+      state_to_string(state_),
+      state_to_string(new_state));
+    state_ = new_state;
+  }
+
   // Keeps angle errors within [-pi, +pi] so the drone always takes the shortest turn {I said I don't know}
   double normalize_angle(double angle) {
-    while (angle > M_PI) angle -= 2.0 * M_PI;
-    while (angle < -M_PI) angle += 2.0 * M_PI;
+    while (angle > PI) angle -= 2.0 * PI;
+    while (angle < -PI) angle += 2.0 * PI;
     return angle;
+  }
+
+  bool fly_toward(
+    const Waypoint & target,
+    double tolerance,
+    double kp,
+    double kp_yaw,
+    double max_speed,
+    double max_yaw_rate,
+    geometry_msgs::msg::TwistStamped & cmd)
+  {
+    double error_x = target.x - current_x_;
+    double error_y = target.y - current_y_;
+    double error_z = target.z - current_z_;
+
+    // Point the nose toward the target
+    double target_yaw = std::atan2(error_y, error_x);
+    double yaw_error = normalize_angle(target_yaw - current_yaw_);
+
+    cmd.twist.linear.x = std::clamp(kp * error_x, -max_speed, max_speed);
+    cmd.twist.linear.y = std::clamp(kp * error_y, -max_speed, max_speed);
+    cmd.twist.linear.z = std::clamp(kp * error_z, -max_speed, max_speed);
+    cmd.twist.angular.z = std::clamp(kp_yaw * yaw_error, -max_yaw_rate, max_yaw_rate);
+
+    return std::abs(error_x) < tolerance &&
+           std::abs(error_y) < tolerance &&
+           std::abs(error_z) < tolerance;
   }
 
   void control_loop() {
@@ -104,6 +182,12 @@ private:
           cmd.twist.linear.z = 0.0;
           cmd.twist.angular.z = 0.0;
 
+          RCLCPP_WARN_THROTTLE(
+              this->get_logger(),
+              *this->get_clock(),
+              1000,
+              "Odometry delayed. Freezing.");
+
           cmd_pub_->publish(cmd);
           return;
 
@@ -125,7 +209,7 @@ private:
 
       case FailsafeLevel::EMERGENCY_LAND:
 
-          state_ = MissionState::LAND;
+          set_state(MissionState::LAND);
           failsafe_land_ = true;
           break;
     }
@@ -148,7 +232,29 @@ private:
     double max_yaw_rate = this->get_parameter("max_yaw_rate").as_double();
     double takeoff_alt = this->get_parameter("takeoff_alt").as_double();
     double hover_duration = this->get_parameter("hover_duration").as_double();
+    double waypoint_tolerance = 0.15;
+    double home_tolerance = 0.5;
+    home_.z = takeoff_alt;
 
+    if (!received_battery_) {
+      RCLCPP_WARN_THROTTLE(
+        this->get_logger(),
+        *this->get_clock(),
+        5000,
+        "Waiting for battery data...");
+    } else if (state_ != MissionState::LAND) {
+      if (battery_percent_ < 15.0) {
+        RCLCPP_ERROR_THROTTLE(
+          this->get_logger(), *this->get_clock(), 1000,
+          "Critical battery (%.1f%%)! Landing immediately.", battery_percent_);
+        set_state(MissionState::LAND);
+      } else if (battery_percent_ < 30.0 && state_ != MissionState::RETURN_HOME) {
+        RCLCPP_WARN(
+          this->get_logger(),
+          "Low battery (%.1f%%)! Returning home.", battery_percent_);
+        set_state(MissionState::RETURN_HOME);
+      }
+    }
 
     if (state_ == MissionState::TAKEOFF) {
       double error_z = takeoff_alt - current_z_;
@@ -156,40 +262,23 @@ private:
 
       if (std::abs(error_z) < 0.1) {
         RCLCPP_INFO(this->get_logger(), "Reached %.1fm! Switching to FLY_TO_WAYPOINT.", takeoff_alt);
-        state_ = MissionState::FLY_TO_WAYPOINT;
+        set_state(MissionState::FLY_TO_WAYPOINT);
       }
     } 
     else if (state_ == MissionState::FLY_TO_WAYPOINT) {
       if (current_wp_idx_ >= waypoints_.size()) {
-        state_ = MissionState::LAND;
-        cmd_pub_->publish(cmd);
-        return;
-      }
-
-      double target_x = waypoints_[current_wp_idx_].x;
-      double target_y = waypoints_[current_wp_idx_].y;
-      double target_z = waypoints_[current_wp_idx_].z;
-
-      double error_x = target_x - current_x_;
-      double error_y = target_y - current_y_;
-      double error_z = target_z - current_z_;
-
-      // Point the nose toward the waypoint
-      double target_yaw = std::atan2(error_y, error_x);
-      double yaw_error = normalize_angle(target_yaw - current_yaw_);
-
-      cmd.twist.linear.x = std::clamp(kp * error_x, -max_speed, max_speed);
-      cmd.twist.linear.y = std::clamp(kp * error_y, -max_speed, max_speed);
-      cmd.twist.linear.z = std::clamp(kp * error_z, -max_speed, max_speed);
-      cmd.twist.angular.z = std::clamp(kp_yaw * yaw_error, -max_yaw_rate, max_yaw_rate);
-
-      if (std::abs(error_x) < 0.1 && std::abs(error_y) < 0.1 && std::abs(error_z) < 0.1) {
+        set_state(MissionState::RETURN_HOME);
+      } else if (fly_toward(waypoints_[current_wp_idx_], waypoint_tolerance, kp, kp_yaw, max_speed, max_yaw_rate, cmd)) {
         hover_start_time_ = this->now();
         RCLCPP_INFO(
           this->get_logger(),
           "Reached waypoint %zu (%.1f, %.1f, %.1f) at yaw %.2f rad. Hovering...",
-          current_wp_idx_, target_x, target_y, target_z, current_yaw_);
-        state_ = MissionState::HOVER;
+          current_wp_idx_,
+          waypoints_[current_wp_idx_].x,
+          waypoints_[current_wp_idx_].y,
+          waypoints_[current_wp_idx_].z,
+          current_yaw_);
+        set_state(MissionState::HOVER);
       }
     }
     else if (state_ == MissionState::HOVER) {
@@ -217,11 +306,20 @@ private:
       if ((this->now() - hover_start_time_).seconds() >= hover_duration) {
         current_wp_idx_++;
         if (current_wp_idx_ >= waypoints_.size()) {
-          RCLCPP_INFO(this->get_logger(), "All waypoints complete! Switching to LAND.");
-          state_ = MissionState::LAND;
+          RCLCPP_INFO(this->get_logger(), "All waypoints complete! Returning home.");
+          set_state(MissionState::RETURN_HOME);
         } else {
-          state_ = MissionState::FLY_TO_WAYPOINT;
+          set_state(MissionState::FLY_TO_WAYPOINT);
         }
+      }
+    }
+    else if (state_ == MissionState::RETURN_HOME) {
+      if (fly_toward(home_, home_tolerance, kp, kp_yaw, max_speed, max_yaw_rate, cmd)) {
+        RCLCPP_INFO(
+          this->get_logger(),
+          "Reached home (%.1f, %.1f, %.1f). Switching to LAND.",
+          home_.x, home_.y, home_.z);
+        set_state(MissionState::LAND);
       }
     }
     else if (state_ == MissionState::LAND) {
@@ -252,6 +350,9 @@ private:
 
   rclcpp::Publisher<geometry_msgs::msg::TwistStamped>::SharedPtr cmd_pub_;
   rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr odom_sub_;
+  rclcpp::Subscription<sensor_msgs::msg::BatteryState>::SharedPtr battery_sub_;
+  rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr return_home_sub_;
+  rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr mission_abort_sub_;
   rclcpp::TimerBase::SharedPtr timer_;
   rclcpp::Time hover_start_time_;
   
@@ -260,6 +361,8 @@ private:
   bool failsafe_land_ = false;
 
   MissionState state_;
+  Waypoint home_{0.0, 0.0, 2.0};
+  double battery_percent_ = 100.0;
   std::vector<Waypoint> waypoints_ = {
     {5.0, 0.0, 2.0},
     {5.0, 3.0, 2.0},
@@ -275,6 +378,7 @@ private:
   FailsafeLevel failsafe_level_ = FailsafeLevel::NONE;
 
   bool received_first_odom_ = false;
+  bool received_battery_ = false;
 };
 
 int main(int argc, char * argv[]) {
