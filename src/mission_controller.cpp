@@ -35,6 +35,23 @@ enum class FailsafeLevel {
     EMERGENCY_LAND
 };
 
+struct ControllerParams {
+  double kp;
+  double kp_yaw;
+  double max_speed;
+  double max_yaw_rate;
+  double takeoff_alt;
+
+  double hover_duration;
+
+  double waypoint_tolerance;
+  double home_tolerance;
+
+  double freeze_timeout;
+  double hover_timeout;
+  double emergency_timeout;
+};
+
 class MissionController : public rclcpp::Node {
 public:
   MissionController() : Node("mission_controller"), state_(MissionState::TAKEOFF) {
@@ -131,13 +148,23 @@ private:
     return angle;
   }
 
+  void update_params() {
+    params_.kp = this->get_parameter("kp").as_double();
+    params_.kp_yaw = this->get_parameter("kp_yaw").as_double();
+    params_.max_speed = this->get_parameter("max_speed").as_double();
+    params_.max_yaw_rate = this->get_parameter("max_yaw_rate").as_double();
+    params_.takeoff_alt = this->get_parameter("takeoff_alt").as_double();
+    params_.hover_duration = this->get_parameter("hover_duration").as_double();
+    params_.waypoint_tolerance = this->get_parameter("waypoint_tolerance").as_double();
+    params_.home_tolerance = this->get_parameter("home_tolerance").as_double();
+    params_.freeze_timeout = this->get_parameter("freeze_timeout").as_double();
+    params_.hover_timeout = this->get_parameter("hover_timeout").as_double();
+    params_.emergency_timeout = this->get_parameter("emergency_timeout").as_double();
+  }
+
   bool fly_toward(
     const Waypoint & target,
     double tolerance,
-    double kp,
-    double kp_yaw,
-    double max_speed,
-    double max_yaw_rate,
     geometry_msgs::msg::TwistStamped & cmd)
   {
     double error_x = target.x - current_x_;
@@ -148,10 +175,10 @@ private:
     double target_yaw = std::atan2(error_y, error_x);
     double yaw_error = normalize_angle(target_yaw - current_yaw_);
 
-    cmd.twist.linear.x = std::clamp(kp * error_x, -max_speed, max_speed);
-    cmd.twist.linear.y = std::clamp(kp * error_y, -max_speed, max_speed);
-    cmd.twist.linear.z = std::clamp(kp * error_z, -max_speed, max_speed);
-    cmd.twist.angular.z = std::clamp(kp_yaw * yaw_error, -max_yaw_rate, max_yaw_rate);
+    cmd.twist.linear.x = std::clamp(params_.kp * error_x, -params_.max_speed, params_.max_speed);
+    cmd.twist.linear.y = std::clamp(params_.kp * error_y, -params_.max_speed, params_.max_speed);
+    cmd.twist.linear.z = std::clamp(params_.kp * error_z, -params_.max_speed, params_.max_speed);
+    cmd.twist.angular.z = std::clamp(params_.kp_yaw * yaw_error, -params_.max_yaw_rate, params_.max_yaw_rate);
 
     return std::abs(error_x) < tolerance &&
            std::abs(error_y) < tolerance &&
@@ -161,25 +188,24 @@ private:
   void control_loop() {
     if (!received_first_odom_) return;
 
+    update_params();
+    home_.z = params_.takeoff_alt;
+
     double odom_age = (this->now() - last_odom_time_).seconds();
 
     auto cmd = geometry_msgs::msg::TwistStamped();
     cmd.header.stamp = this->now();
     cmd.header.frame_id = "odom";
 
-    double freeze_timeout = this->get_parameter("freeze_timeout").as_double();
-    double hover_timeout = this->get_parameter("hover_timeout").as_double();
-    double emergency_timeout = this->get_parameter("emergency_timeout").as_double();
-
-    if (odom_age < freeze_timeout)
+    if (odom_age < params_.freeze_timeout)
     {
       failsafe_level_ = FailsafeLevel::NONE;
     }
-      else if (odom_age < hover_timeout)
+      else if (odom_age < params_.hover_timeout)
     {
       failsafe_level_ = FailsafeLevel::FREEZE;
     }
-      else if (odom_age < emergency_timeout)
+      else if (odom_age < params_.emergency_timeout)
     {
       failsafe_level_ = FailsafeLevel::HOVER;
     }
@@ -245,16 +271,6 @@ private:
     }
     */
 
-    double kp = this->get_parameter("kp").as_double();
-    double kp_yaw = this->get_parameter("kp_yaw").as_double();
-    double max_speed = this->get_parameter("max_speed").as_double();
-    double max_yaw_rate = this->get_parameter("max_yaw_rate").as_double();
-    double takeoff_alt = this->get_parameter("takeoff_alt").as_double();
-    double hover_duration = this->get_parameter("hover_duration").as_double();
-    double waypoint_tolerance = this->get_parameter("waypoint_tolerance").as_double();
-    double home_tolerance = this->get_parameter("home_tolerance").as_double();
-    home_.z = takeoff_alt;
-
     if (!received_battery_) {
       RCLCPP_WARN_THROTTLE(
         this->get_logger(),
@@ -277,11 +293,11 @@ private:
 
     switch (state_) {
       case MissionState::TAKEOFF: {
-        double error_z = takeoff_alt - current_z_;
-        cmd.twist.linear.z = std::clamp(kp * error_z, -max_speed, max_speed);
+        double error_z = params_.takeoff_alt - current_z_;
+        cmd.twist.linear.z = std::clamp(params_.kp * error_z, -params_.max_speed, params_.max_speed);
 
         if (std::abs(error_z) < 0.1) {
-          RCLCPP_INFO(this->get_logger(), "Reached %.1fm! Switching to FLY_TO_WAYPOINT.", takeoff_alt);
+          RCLCPP_INFO(this->get_logger(), "Reached %.1fm! Switching to FLY_TO_WAYPOINT.", params_.takeoff_alt);
           set_state(MissionState::FLY_TO_WAYPOINT);
         }
         break;
@@ -290,7 +306,7 @@ private:
       case MissionState::FLY_TO_WAYPOINT: {
         if (current_wp_idx_ >= waypoints_.size()) {
           set_state(MissionState::RETURN_HOME);
-        } else if (fly_toward(waypoints_[current_wp_idx_], waypoint_tolerance, kp, kp_yaw, max_speed, max_yaw_rate, cmd)) {
+        } else if (fly_toward(waypoints_[current_wp_idx_], params_.waypoint_tolerance, cmd)) {
           hover_start_time_ = this->now();
           RCLCPP_INFO(
             this->get_logger(),
@@ -327,7 +343,7 @@ private:
           return;
         } */
 
-        if ((this->now() - hover_start_time_).seconds() >= hover_duration) {
+        if ((this->now() - hover_start_time_).seconds() >= params_.hover_duration) {
           current_wp_idx_++;
           if (current_wp_idx_ >= waypoints_.size()) {
             RCLCPP_INFO(this->get_logger(), "All waypoints complete! Returning home.");
@@ -349,7 +365,7 @@ private:
       } */
 
       case MissionState::RETURN_HOME: {
-        if (fly_toward(home_, home_tolerance, kp, kp_yaw, max_speed, max_yaw_rate, cmd)) {
+        if (fly_toward(home_, params_.home_tolerance, cmd)) {
           RCLCPP_INFO(
             this->get_logger(),
             "Reached home (%.1f, %.1f, %.1f). Switching to LAND.",
@@ -365,7 +381,7 @@ private:
         cmd.twist.linear.x = 0.0;
         cmd.twist.linear.y = 0.0;
         cmd.twist.angular.z = 0.0;
-        cmd.twist.linear.z = std::clamp(kp * error_z, -max_speed, 0.0);
+        cmd.twist.linear.z = std::clamp(params_.kp * error_z, -params_.max_speed, 0.0);
 
         // Manual calculate vertical position for failsafe mode
         if (failsafe_land_) {
@@ -406,6 +422,7 @@ private:
   bool failsafe_land_ = false;
 
   MissionState state_;
+  ControllerParams params_{};
   Waypoint home_{0.0, 0.0, 2.0};
   double battery_percent_ = 100.0;
   std::vector<Waypoint> waypoints_ = {
